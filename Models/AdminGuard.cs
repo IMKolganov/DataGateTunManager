@@ -1,6 +1,13 @@
-﻿namespace DataGateTunManager.Models;
+﻿using System.Security.Principal;
 
-public class AdminGuard
+namespace DataGateTunManager.Models;
+
+public static class AdminGuard
 {
-    
+    public static bool IsAdministrator()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var principal = new WindowsPrincipal(identity);
+        return principal.IsInRole(WindowsBuiltInRole.Administrator);
+    }
 }

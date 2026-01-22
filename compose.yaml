@@ -1,0 +1,7 @@
+﻿services:
+  datagatetunmanager:
+    image: datagatetunmanager
+    build:
+      context: .
+      dockerfile: Dockerfile
+
