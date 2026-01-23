@@ -17,43 +17,70 @@ public sealed class TunManager
         _logger = logger;
     }
 
-    public Task<ExitCode> InstallAsync(CancellationToken ct)
+    public async Task<ExitCode> InstallAsync(CancellationToken ct)
     {
         if (!_wintun.IsAvailable())
         {
             _logger.Error($"wintun.dll not found: {_env.WintunDllPath}");
-            return Task.FromResult(ExitCode.DependencyMissing);
+            return ExitCode.DependencyMissing;
         }
 
         var rc = _wintun.TryLoad();
         if (rc != ExitCode.Ok)
-            return Task.FromResult(rc);
+            return rc;
 
         try
         {
-            var existing = _wintun.OpenAdapter(_env.AdapterName);
+            var existing = _wintun.OpenAdapter(_env.AdapterName, out var openErr);
             if (existing != nint.Zero)
             {
                 _wintun.CloseAdapter(existing);
                 _logger.Info($"Adapter already exists: {_env.AdapterName}");
-                return Task.FromResult(ExitCode.Ok);
+                return ExitCode.Ok;
             }
 
-            var adapter = _wintun.CreateAdapter(_env.AdapterName, _env.TunnelType, requestedGuid: null);
+            _logger.Info($"WintunOpenAdapter failed. Win32Error={openErr}");
+
+            _logger.Info($"Creating adapter. Name='{_env.AdapterName}', Type='{_env.TunnelType}'");
+
+            var adapter = _wintun.CreateAdapter(_env.AdapterName, _env.TunnelType, requestedGuid: null,
+                out var createErr);
+
+            _logger.Info($"WintunCreateAdapter returned: 0x{adapter.ToInt64():X}");
+
             if (adapter == nint.Zero)
             {
-                _logger.Error("WintunCreateAdapter returned NULL.");
-                return Task.FromResult(ExitCode.OperationFailed);
+                _logger.Error($"WintunCreateAdapter failed. Win32Error={createErr}");
+                await DumpDiagnostics(ct);
+                return ExitCode.OperationFailed;
             }
 
             _wintun.CloseAdapter(adapter);
-            _logger.Info($"Adapter created: {_env.AdapterName}");
-            return Task.FromResult(ExitCode.Ok);
+
+            // Verify by PnP (more reliable than NetAdapter immediately after creation)
+            var ps =
+                "-NoProfile -ExecutionPolicy Bypass -Command " +
+                $"\"Get-PnpDevice -Class Net | ? {{$_.FriendlyName -eq '{EscapePs(_env.AdapterName)}'}} | " +
+                "Select Status,FriendlyName,InstanceId | Format-Table -AutoSize\"";
+
+            var pnp = await _shell.RunAsync("powershell", ps, ct);
+            _logger.Info($"PnP verify exitcode: {pnp.ExitCode}");
+
+            if (string.IsNullOrWhiteSpace(pnp.StdOut) || pnp.StdOut.Contains("----"))
+            {
+                _logger.Error("Adapter handle was returned, but PnP device was NOT found.");
+                await DumpDiagnostics(ct);
+                return ExitCode.OperationFailed;
+            }
+
+            _logger.Info($"Adapter created and verified: {_env.AdapterName}");
+            return ExitCode.Ok;
         }
         catch (Exception ex)
         {
-            _logger.Error($"Install failed: {ex.Message}");
-            return Task.FromResult(ExitCode.OperationFailed);
+            _logger.Error($"Install failed: {ex}");
+            await DumpDiagnostics(ct);
+            return ExitCode.OperationFailed;
         }
         finally
         {
@@ -65,18 +92,40 @@ public sealed class TunManager
     {
         _logger.Info($"Trying to remove adapter '{_env.AdapterName}'");
 
+        // Again: explicit outputs, so we know WHICH branch ran and WHY.
         var ps =
             "-NoProfile -ExecutionPolicy Bypass -Command " +
             $"\"$name='{EscapePsSingleQuoted(_env.AdapterName)}';" +
+
+            // 1) Try remove by NetAdapter name
             "$a=Get-NetAdapter -Name $name -ErrorAction SilentlyContinue;" +
-            "if($a){Remove-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop; exit 0 }" +
+            "if($a){" +
+            "  'FOUND_NETADAPTER';" +
+            "  $a | Select Name,Status,InterfaceDescription | Format-List | Out-String;" +
+            "  Remove-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop;" +
+            "  'REMOVED_NETADAPTER'; exit 0" +
+            "}" +
+
+            // 2) Try remove by PnP device
             "$p=Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | ? { $_.FriendlyName -eq $name } | Select -First 1;" +
-            "if($p){Remove-PnpDevice -InstanceId $p.InstanceId -Confirm:$false -ErrorAction Stop; exit 0 }" +
-            "exit 10\"";
+            "if($p){" +
+            "  'FOUND_PNP';" +
+            "  $p | Select Status,FriendlyName,InstanceId | Format-List | Out-String;" +
+            "  Remove-PnpDevice -InstanceId $p.InstanceId -Confirm:$false -ErrorAction Stop;" +
+            "  'REMOVED_PNP'; exit 0" +
+            "}" +
 
-        var rc = await _shell.RunAsync("powershell", ps, ct);
+            "'NOTFOUND'; exit 10\"";
 
-        var result = rc switch
+        var run = await _shell.RunAsync("powershell", ps, ct);
+
+        _logger.Info($"Uninstall powershell exitcode: {run.ExitCode}");
+        if (!string.IsNullOrWhiteSpace(run.StdOut))
+            _logger.Info(run.StdOut.TrimEnd());
+        if (!string.IsNullOrWhiteSpace(run.StdErr))
+            _logger.Error(run.StdErr.TrimEnd());
+
+        var result = run.ExitCode switch
         {
             0 => ExitCode.Ok,
             10 => ExitCode.NotFound,
@@ -87,8 +136,6 @@ public sealed class TunManager
         return result;
     }
 
-
-
     public async Task<ExitCode> StatusAsync(CancellationToken ct)
     {
         var rc = await _shell.RunAsync(
@@ -97,8 +144,29 @@ public sealed class TunManager
             "\"Get-NetAdapter | Select Name, Status, InterfaceDescription | Format-Table -AutoSize\"",
             ct);
 
-        return rc == 0 ? ExitCode.Ok : ExitCode.OperationFailed;
+        return rc.ExitCode == 0 ? ExitCode.Ok : ExitCode.OperationFailed;
     }
 
+    private async Task DumpDiagnostics(CancellationToken ct)
+    {
+        _logger.Info($"ExeDir: {_env.BaseDir}");
+        _logger.Info($"AdapterName: {_env.AdapterName}");
+        _logger.Info($"TunnelType: {_env.TunnelType}");
+        _logger.Info($"WintunDll: {_env.WintunDllPath}");
+
+        await _shell.RunAsync(
+            "powershell",
+            "-NoProfile -ExecutionPolicy Bypass -Command " +
+            "\"Get-PnpDevice -Class Net | Select Status,FriendlyName,InstanceId | Format-Table -AutoSize\"",
+            ct);
+
+        await _shell.RunAsync(
+            "powershell",
+            "-NoProfile -ExecutionPolicy Bypass -Command " +
+            "\"Get-NetAdapter | Select Name,Status,InterfaceDescription,ifIndex | Sort-Object ifIndex | Format-Table -AutoSize\"",
+            ct);
+    }
+
+    private static string EscapePs(string s) => s.Replace("'", "''");
     private static string EscapePsSingleQuoted(string s) => s.Replace("'", "''");
 }

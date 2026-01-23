@@ -1,7 +1,8 @@
 ﻿namespace DataGateTunManager;
 
+public sealed record ProcessResult(int ExitCode, string StdOut, string StdErr);
+
 public interface IProcessShell
 {
-    ILogger Logger { get; }
-    Task<int> RunAsync(string fileName, string arguments, CancellationToken ct);
+    Task<ProcessResult> RunAsync(string fileName, string arguments, CancellationToken ct);
 }

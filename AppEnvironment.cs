@@ -7,7 +7,8 @@ public sealed record AppEnvironment(
     string BaseDir,
     string AdapterName,
     string TunnelType,
-    string WintunDllPath
+    string WintunDllPath,
+    string WintunInfPath
 )
 {
     public static AppEnvironment Create() =>
@@ -33,6 +34,7 @@ public sealed record AppEnvironment(
         };
 
         var wintunPath = Path.Combine(baseDir, "wintun", defaultRid, "wintun.dll");
+        var wintunInf = Path.Combine(baseDir, "wintun", "amd64", "wintun.inf");
 
         // CLI overrides
         for (var i = 0; i < args.Length; i++)
@@ -80,7 +82,8 @@ public sealed record AppEnvironment(
             BaseDir: baseDir,
             AdapterName: adapterName,
             TunnelType: tunnelType,
-            WintunDllPath: wintunPath
+            WintunDllPath: wintunPath,
+            WintunInfPath: wintunInf
         );
     }
 }
